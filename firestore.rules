@@ -1,0 +1,162 @@
+crules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid))
+        .data.role;
+    }
+
+    function staffOrOwner() {
+      return signedIn() && userRole() in ['staff', 'owner'];
+    }
+
+    match /users/{uid} {
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'customer';
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.get('cafeId', null) == resource.data.get('cafeId', null);
+      allow delete: if false;
+    }
+
+    match /cafes/{cafeId} {
+      allow read: if signedIn();
+      allow write: if signedIn() && userRole() == 'owner';
+    }
+
+    match /menuItems/{itemId} {
+      allow read: if signedIn();
+      allow create, update, delete: if staffOrOwner();
+    }
+
+    match /orders/{orderId} {
+      allow create: if signedIn()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'Placed';
+      allow read: if signedIn()
+        && (resource.data.customerId == request.auth.uid || staffOrOwner());
+      allow update: if signedIn()
+        && (resource.data.customerId == request.auth.uid || staffOrOwner());
+      allow delete: if false;
+    }
+
+
+    // Owner records use cafeId and server-generated updatedAt/updatedBy.
+    // Expenses: category/description strings, positive amount, timestamp date.
+    // Vendors: name/contact/items strings and pending/approved status.
+    // Shifts: staffName/staffId/position/supervisor/hours/trainingChecklist strings, date.
+    function isOwner() {
+      return signedIn() && userRole() == 'owner';
+    }
+    function text(value, min, max) {
+      return value is string && value.size() >= min && value.size() <= max;
+    }
+    function validOwnerRecord(d) {
+      return text(d.cafeId, 1, 128)
+        && exists(/databases/$(database)/documents/cafes/$(d.cafeId))
+        && d.updatedAt == request.time
+        && d.updatedBy == request.auth.uid;
+    }
+    function validExpense(d) {
+      return d.keys().hasAll(['cafeId', 'category', 'amount', 'date', 'description', 'updatedAt', 'updatedBy'])
+        && d.keys().hasOnly(['cafeId', 'category', 'amount', 'date', 'description', 'updatedAt', 'updatedBy'])
+        && validOwnerRecord(d)
+        && text(d.category, 1, 100) && text(d.description, 0, 2000)
+        && d.amount is number && d.amount > 0 && d.amount <= 100000000
+        && d.date is timestamp;
+    }
+    function validVendor(d) {
+      return d.keys().hasAll(['cafeId', 'name', 'contact', 'items', 'status', 'updatedAt', 'updatedBy'])
+        && d.keys().hasOnly(['cafeId', 'name', 'contact', 'items', 'status', 'updatedAt', 'updatedBy'])
+        && validOwnerRecord(d)
+        && text(d.name, 1, 200) && text(d.contact, 1, 300)
+        && text(d.items, 1, 4000) && d.status in ['pending', 'approved'];
+    }
+    function validShift(d) {
+      return d.keys().hasAll(['cafeId', 'staffName', 'staffId', 'position', 'supervisor', 'hours', 'trainingChecklist', 'date', 'updatedAt', 'updatedBy'])
+        && d.keys().hasOnly(['cafeId', 'staffName', 'staffId', 'position', 'supervisor', 'hours', 'trainingChecklist', 'date', 'updatedAt', 'updatedBy'])
+        && validOwnerRecord(d)
+        && text(d.staffName, 1, 200) && text(d.staffId, 1, 128)
+        && text(d.position, 1, 200) && text(d.supervisor, 1, 200)
+        && text(d.hours, 1, 200) && text(d.trainingChecklist, 0, 4000)
+        && d.date is timestamp;
+    }
+    match /expenses/{id} {
+      allow read, delete: if isOwner();
+      allow create: if isOwner() && validExpense(request.resource.data);
+      allow update: if isOwner() && validExpense(request.resource.data)
+        && request.resource.data.cafeId == resource.data.cafeId;
+    }
+    match /vendors/{id} {
+      allow read, delete: if isOwner();
+      allow create: if isOwner() && validVendor(request.resource.data);
+      allow update: if isOwner() && validVendor(request.resource.data)
+        && request.resource.data.cafeId == resource.data.cafeId;
+    }
+    match /shifts/{id} {
+      allow read: if isOwner() || (signedIn() && resource.data.staffId == request.auth.uid);
+      allow delete: if isOwner();
+      allow create: if isOwner() && validShift(request.resource.data);
+      allow update: if isOwner() && validShift(request.resource.data)
+        && request.resource.data.cafeId == resource.data.cafeId;
+    }
+    match /feedback/{id} {
+      allow read: if isOwner();
+    }
+
+    // Staff tasks: cafe-scoped, immutable creator/cafe/order/description.
+    function isStaffOf(cafeId) {
+      return signedIn() && userRole() == 'staff'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.cafeId == cafeId;
+    }
+    function validTask(d) {
+      return d.keys().hasAll(['cafeId', 'orderId', 'description', 'status', 'createdAt', 'completedAt', 'handoverNote', 'createdBy'])
+        && d.keys().hasOnly(['cafeId', 'orderId', 'description', 'status', 'createdAt', 'completedAt', 'handoverNote', 'createdBy'])
+        && text(d.cafeId, 1, 128) && text(d.description, 1, 2000)
+        && text(d.createdBy, 1, 200) && text(d.handoverNote, 0, 4000)
+        && (d.orderId == null || text(d.orderId, 1, 128))
+        && d.createdAt is timestamp
+        && ((d.status == 'pending' && d.completedAt == null)
+          || (d.status == 'completed' && d.completedAt is timestamp));
+    }
+    match /staffTasks/{id} {
+      allow read: if isOwner() || isStaffOf(resource.data.cafeId);
+      allow create: if isStaffOf(request.resource.data.cafeId)
+        && validTask(request.resource.data)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time;
+      allow update: if isStaffOf(resource.data.cafeId)
+        && validTask(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'completedAt', 'handoverNote'])
+        && (request.resource.data.status == resource.data.status
+          || (resource.data.status == 'pending' && request.resource.data.status == 'completed'))
+        && (request.resource.data.completedAt == resource.data.completedAt
+          || request.resource.data.completedAt == request.time);
+    }
+    // Amendments are supplied by a trusted backend; staff decisions never alter orders.
+    match /orderAmendments/{id} {
+      allow read: if isOwner() || isStaffOf(resource.data.cafeId);
+      allow update: if isStaffOf(resource.data.cafeId)
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['accepted', 'rejected']
+        && text(request.resource.data.responseNote, 0, 4000)
+        && text(request.resource.data.respondedBy, 1, 200)
+        && request.resource.data.respondedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'responseNote', 'respondedAt', 'respondedBy']);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
